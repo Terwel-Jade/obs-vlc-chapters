@@ -43,9 +43,6 @@ endif()
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vlc/include")
 target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE $<$<COMPILE_LANG_AND_ID:C,AppleClang,Clang>:-Wno-shorten-64-to-32>)
 
-target_sources(
-  ${CMAKE_PROJECT_NAME}
-  PRIVATE src/plugin-main.c src/vlc-chapters-plugin.h src/vlc-chapters-source.c
-)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/vlc-chapters-plugin.h src/vlc-chapters-source.c)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
