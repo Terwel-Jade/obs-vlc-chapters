@@ -224,6 +224,7 @@ static bool load_libvlc_module(void)
 }
 
 extern struct obs_source_info vlc_chapters_source_info;
+extern void chapter_dock_load(void);
 
 bool load_libvlc(void)
 {
@@ -255,6 +256,7 @@ bool obs_module_load(void)
 	blog(LOG_INFO, "[vlc-chapters]: VLC %s found, VLC Chapter Player source enabled", libvlc_get_version_());
 
 	obs_register_source(&vlc_chapters_source_info);
+	chapter_dock_load();
 	return true;
 }
 

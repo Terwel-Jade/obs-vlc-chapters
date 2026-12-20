@@ -3,8 +3,19 @@
 An OBS Studio plugin that adds a **VLC Chapter Player** source: play any audio or video file through VLC,
 jump to chapters and timestamps, and browse them in a Chapters dock.
 
-Status: **milestone 2 (Chapters)**. The source is a port of OBS's built-in VLC Video Source under its own id
-(`vlc_chapters_source`), so both can be used side by side. The Chapters dock comes in milestone 3.
+Status: **milestone 3 (Dock)**. The source is a port of OBS's built-in VLC Video Source under its own id
+(`vlc_chapters_source`), so both can be used side by side.
+
+## Chapters dock
+
+Open it from **Docks > Chapters**. It follows the VLC Chapter Player source in the current scene (untick
+"Follow current scene" to pick one yourself), shows the file, position and chapter list, and highlights the
+chapter that is playing.
+
+- **Double click** a chapter to jump to it. A single click only selects it, so a stray click while live does nothing.
+- Right click: jump, copy timestamp, rename or delete (your own timestamps only).
+- Search box filters long lists. Previous / Play-Pause / Next, Add Timestamp, and Export (writes
+  `<name>.chapters.txt` next to the media file).
 
 ## Chapters
 
