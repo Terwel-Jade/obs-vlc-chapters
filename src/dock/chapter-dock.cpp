@@ -392,7 +392,7 @@ void ChapterDock::reloadChapters()
 
 	list->clear();
 	const QJsonArray chapters = QJsonDocument::fromJson(json).array();
-	for (const QJsonValue &v : chapters) {
+	for (const QJsonValue v : chapters) {
 		QJsonObject ch = v.toObject();
 		auto *item = new QTreeWidgetItem(list);
 		QString origin = ch["origin"].toString();
