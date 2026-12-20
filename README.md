@@ -3,8 +3,37 @@
 An OBS Studio plugin that adds a **VLC Chapter Player** source: play any audio or video file through VLC,
 jump to chapters and timestamps, and browse them in a Chapters dock.
 
-Status: **milestone 1 (Player)**. The source is a port of OBS's built-in VLC Video Source under its own id
-(`vlc_chapters_source`), so both can be used side by side. Chapters and the dock come in milestones 2 and 3.
+Status: **milestone 2 (Chapters)**. The source is a port of OBS's built-in VLC Video Source under its own id
+(`vlc_chapters_source`), so both can be used side by side. The Chapters dock comes in milestone 3.
+
+## Chapters
+
+Chapters are merged from three places:
+
+1. **Your timestamps**, added with the "Add Timestamp" hotkey (saved in the scene collection, per file).
+2. **A sidecar file** next to the media with the same name, which replaces embedded chapters:
+   `movie.chapters.txt` (one `0:00 Title` per line), `movie.cue`, `movie.vtt` / `movie.chapters.vtt`
+   (WebVTT chapters), or `movie.ffmetadata` (FFmpeg's chapter format).
+3. **Chapters embedded in the file** (MP4/M4B chapter tracks, MKV chapters), unless
+   "Ignore chapters embedded in the media file" is ticked in the source properties.
+
+Hotkeys (Settings > Hotkeys, per source): Next Chapter, Previous Chapter (within 3 s of a chapter's start it
+goes to the one before), Add Timestamp, and Jump to Chapter 1-9.
+
+The time shown in OBS's media controls is smoothed: VLC itself only reports the position every 250-500 ms.
+
+### Source API (procs and signals)
+
+| Kind | Signature |
+| --- | --- |
+| proc | `get_chapters(out string json)` |
+| proc | `get_status(out string path, out int index, out int time_ms, out int duration_ms, out int state)` |
+| proc | `jump_to(in int index, out bool ok)`, `seek_ms(in int ms)`, `next_chapter()`, `previous_chapter()` |
+| proc | `add_marker(in string title, out bool ok)`, `rename_marker(in int index, in string title, out bool ok)`, `remove_marker(in int index, out bool ok)` |
+| proc | `export_chapters(out bool ok, out string path)` writes `<name>.chapters.txt` next to the media |
+| signal | `chapters_changed(ptr source)`, `chapter_changed(ptr source, int index)` |
+
+Run the parser tests with `cmake -DENABLE_TESTS=ON` and `ctest`.
 
 ## Requirements
 

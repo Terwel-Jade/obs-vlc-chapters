@@ -154,6 +154,14 @@ extern LIBVLC_MEDIA_LIST_PLAYER_SET_PLAYBACK_MODE libvlc_media_list_player_set_p
 extern LIBVLC_MEDIA_LIST_PLAYER_NEXT libvlc_media_list_player_next_;
 extern LIBVLC_MEDIA_LIST_PLAYER_PREVIOUS libvlc_media_list_player_previous_;
 
+/* libvlc chapters (optional: NULL when the installed VLC lacks them) */
+typedef int (*LIBVLC_MEDIA_PLAYER_GET_FULL_CHAPTER_DESCRIPTIONS)(libvlc_media_player_t *p_mi, int i_chapters_of_title,
+								 libvlc_chapter_description_t ***pp_chapters);
+typedef void (*LIBVLC_CHAPTER_DESCRIPTIONS_RELEASE)(libvlc_chapter_description_t **p_chapters, unsigned i_count);
+
+extern LIBVLC_MEDIA_PLAYER_GET_FULL_CHAPTER_DESCRIPTIONS libvlc_media_player_get_full_chapter_descriptions_;
+extern LIBVLC_CHAPTER_DESCRIPTIONS_RELEASE libvlc_chapter_descriptions_release_;
+
 #define EXTENSIONS_AUDIO \
 	"*.3ga;"         \
 	"*.669;"         \

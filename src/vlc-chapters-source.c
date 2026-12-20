@@ -14,6 +14,7 @@
 #include <util/threading.h>
 #include <util/platform.h>
 #include <util/dstr.h>
+#include "chapters.h"
 
 #define do_log(level, format, ...) \
 	blog(level, "[vlc_chapters_source: '%s'] " format, obs_source_get_name(ss->source), ##__VA_ARGS__)
@@ -32,6 +33,8 @@
 #define S_NETWORK_CACHING              "network_caching"
 #define S_TRACK                        "track"
 #define S_SUBTITLE_ENABLE              "subtitle_enable"
+#define S_HIDE_EMBEDDED                "hide_embedded_chapters"
+#define S_USER_CHAPTERS                "user_chapters"
 #define S_SUBTITLE_TRACK               "subtitle"
 
 #define T_(text) obs_module_text(text)
@@ -46,6 +49,7 @@
 #define T_TRACK                        T_("AudioTrack")
 #define T_SUBTITLE_ENABLE              T_("SubtitleEnable")
 #define T_SUBTITLE_TRACK               T_("SubtitleTrack")
+#define T_HIDE_EMBEDDED                T_("HideEmbeddedChapters")
 
 /* clang-format on */
 
@@ -85,6 +89,29 @@ struct vlc_source {
 	obs_hotkey_id stop_hotkey;
 	obs_hotkey_id playlist_next_hotkey;
 	obs_hotkey_id playlist_prev_hotkey;
+
+	/* smoothed playback clock: VLC only reports time in ~250-500 ms steps */
+	pthread_mutex_t time_mutex;
+	bool clock_valid;
+	bool clock_running;
+	int64_t clock_base_ms;
+	uint64_t clock_base_ns;
+	int64_t clock_last_vlc;
+	uint64_t clock_seek_ns;
+
+	/* chapters */
+	pthread_mutex_t chapters_mutex;
+	struct chapter_list chapters;
+	char *chapters_path;
+	int current_chapter;
+	bool hide_embedded;
+	volatile bool refresh_needed;
+	int64_t pending_seek_ms;
+
+	obs_hotkey_id chapter_next_hotkey;
+	obs_hotkey_id chapter_prev_hotkey;
+	obs_hotkey_id add_marker_hotkey;
+	obs_hotkey_id jump_hotkeys[9];
 };
 
 static libvlc_media_t *get_media(media_file_array_t *files, const char *path)
@@ -360,6 +387,10 @@ static void vlcs_destroy(void *data)
 
 	free_files(&c->files);
 	pthread_mutex_destroy(&c->mutex);
+	pthread_mutex_destroy(&c->time_mutex);
+	pthread_mutex_destroy(&c->chapters_mutex);
+	chapter_list_free(&c->chapters);
+	bfree(c->chapters_path);
 	bfree(c);
 }
 
@@ -631,6 +662,8 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	subtitle_index = (int)obs_data_get_int(settings, S_SUBTITLE_TRACK);
 
 	subtitle_enable = obs_data_get_bool(settings, S_SUBTITLE_ENABLE);
+	c->hide_embedded = obs_data_get_bool(settings, S_HIDE_EMBEDDED);
+	os_atomic_set_bool(&c->refresh_needed, true);
 
 	if (astrcmpi(behavior, S_BEHAVIOR_PAUSE_UNPAUSE) == 0) {
 		c->behavior = BEHAVIOR_PAUSE_UNPAUSE;
@@ -847,18 +880,657 @@ static int64_t vlcs_get_duration(void *data)
 	return (int64_t)libvlc_media_player_get_length_(c->media_player);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Smoothed playback clock                                                   */
+/*                                                                           */
+/* libvlc_media_player_get_time() only changes every 250-500 ms and can be  */
+/* up to ~250 ms ahead of or behind the real position, which makes OBS's    */
+/* time display skip seconds. We run our own millisecond clock while VLC is */
+/* playing and gently steer it toward each new value VLC reports.           */
+
+#define CLOCK_RESYNC_MS 1000
+#define CLOCK_SEEK_GRACE_NS 1500000000ULL
+
+static inline int64_t clock_now_ms(struct vlc_source *c, uint64_t now)
+{
+	if (!c->clock_running)
+		return c->clock_base_ms;
+	return c->clock_base_ms + (int64_t)((now - c->clock_base_ns) / 1000000ULL);
+}
+
 static int64_t vlcs_get_time(void *data)
 {
 	struct vlc_source *c = data;
 
-	return (int64_t)libvlc_media_player_get_time_(c->media_player);
+	int64_t vlc_ms = (int64_t)libvlc_media_player_get_time_(c->media_player);
+	libvlc_state_t state = libvlc_media_player_get_state_(c->media_player);
+	uint64_t now = os_gettime_ns();
+	bool playing = state == libvlc_Playing;
+	int64_t t;
+
+	pthread_mutex_lock(&c->time_mutex);
+
+	if (vlc_ms < 0 || state == libvlc_Stopped || state == libvlc_NothingSpecial) {
+		c->clock_valid = false;
+		pthread_mutex_unlock(&c->time_mutex);
+		return vlc_ms < 0 ? vlc_ms : 0;
+	}
+
+	if (!c->clock_valid) {
+		c->clock_valid = true;
+		c->clock_running = playing;
+		c->clock_base_ms = vlc_ms;
+		c->clock_base_ns = now;
+		c->clock_last_vlc = vlc_ms;
+	} else {
+		if (c->clock_running != playing) {
+			c->clock_base_ms = clock_now_ms(c, now);
+			c->clock_base_ns = now;
+			c->clock_running = playing;
+		}
+
+		if (vlc_ms != c->clock_last_vlc) {
+			int64_t err = vlc_ms - clock_now_ms(c, now);
+			bool big = err > CLOCK_RESYNC_MS || err < -CLOCK_RESYNC_MS;
+			bool seeking = now - c->clock_seek_ns < CLOCK_SEEK_GRACE_NS;
+
+			if (big && seeking) {
+				/* VLC still reports the old position right after a seek; ignore it */
+			} else {
+				if (big) {
+					c->clock_base_ms = vlc_ms;
+					c->clock_base_ns = now;
+				} else {
+					c->clock_base_ms += err / 8;
+				}
+				c->clock_last_vlc = vlc_ms;
+			}
+		}
+	}
+
+	t = clock_now_ms(c, now);
+	pthread_mutex_unlock(&c->time_mutex);
+
+	int64_t length = (int64_t)libvlc_media_player_get_length_(c->media_player);
+	if (length > 0 && t > length)
+		t = length;
+	if (t < 0)
+		t = 0;
+	return t;
 }
 
 static void vlcs_set_time(void *data, int64_t ms)
 {
 	struct vlc_source *c = data;
 
+	if (ms < 0)
+		ms = 0;
+
 	libvlc_media_player_set_time_(c->media_player, (libvlc_time_t)ms);
+
+	pthread_mutex_lock(&c->time_mutex);
+	c->clock_valid = true;
+	c->clock_running = libvlc_media_player_get_state_(c->media_player) == libvlc_Playing;
+	c->clock_base_ms = ms;
+	c->clock_base_ns = os_gettime_ns();
+	c->clock_seek_ns = c->clock_base_ns;
+	pthread_mutex_unlock(&c->time_mutex);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Chapters                                                                  */
+
+static const char *sidecar_suffixes[] = {".chapters.txt", ".chapters.vtt", ".cue", ".vtt", ".ffmetadata", ".ffmeta"};
+
+static void signal_chapters_changed(struct vlc_source *c)
+{
+	struct calldata cd;
+	uint8_t stack[128];
+	calldata_init_fixed(&cd, stack, sizeof(stack));
+	calldata_set_ptr(&cd, "source", c->source);
+	signal_handler_signal(obs_source_get_signal_handler(c->source), "chapters_changed", &cd);
+}
+
+static void signal_chapter_changed(struct vlc_source *c, int index)
+{
+	struct calldata cd;
+	uint8_t stack[128];
+	calldata_init_fixed(&cd, stack, sizeof(stack));
+	calldata_set_ptr(&cd, "source", c->source);
+	calldata_set_int(&cd, "index", index);
+	signal_handler_signal(obs_source_get_signal_handler(c->source), "chapter_changed", &cd);
+}
+
+/* Returns the playlist path of the media VLC is playing now, or NULL. bfree() the result. */
+static char *current_media_path(struct vlc_source *c)
+{
+	libvlc_media_t *media = libvlc_media_player_get_media_(c->media_player);
+	char *path = NULL;
+
+	if (!media)
+		return NULL;
+
+	pthread_mutex_lock(&c->mutex);
+	for (size_t i = 0; i < c->files.num; i++) {
+		if (c->files.array[i].media == media) {
+			path = bstrdup(c->files.array[i].path);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&c->mutex);
+
+	libvlc_media_release_(media);
+	return path;
+}
+
+static void load_embedded_chapters(struct vlc_source *c, struct chapter_list *list)
+{
+	libvlc_chapter_description_t **descs = NULL;
+	int count;
+
+	if (!libvlc_media_player_get_full_chapter_descriptions_)
+		return;
+
+	count = libvlc_media_player_get_full_chapter_descriptions_(c->media_player, -1, &descs);
+	if (count <= 0 || !descs)
+		return;
+
+	for (int i = 0; i < count; i++) {
+		libvlc_chapter_description_t *d = descs[i];
+		struct dstr title = {0};
+
+		if (!d)
+			continue;
+		if (d->psz_name && *d->psz_name)
+			dstr_copy(&title, d->psz_name);
+		else
+			dstr_printf(&title, "Chapter %d", i + 1);
+
+		int64_t end = d->i_duration > 0 ? d->i_time_offset + d->i_duration : -1;
+		chapter_list_add(list, d->i_time_offset, end, title.array, CHAPTER_ORIGIN_EMBEDDED);
+		dstr_free(&title);
+	}
+
+	libvlc_chapter_descriptions_release_(descs, (unsigned)count);
+}
+
+static void load_sidecar_chapters(const char *media_path, struct chapter_list *list)
+{
+	struct dstr base = {0};
+	struct dstr candidate = {0};
+	const char *ext;
+
+	if (!media_path || strstr(media_path, "://"))
+		return;
+
+	dstr_copy(&base, media_path);
+	ext = os_get_path_extension(base.array);
+	if (ext)
+		dstr_resize(&base, (size_t)(ext - base.array));
+
+	for (size_t pass = 0; pass < 2; pass++) {
+		/* pass 0: "movie.chapters.txt", pass 1: "movie.mp4.chapters.txt" */
+		const char *stem = pass == 0 ? base.array : media_path;
+
+		for (size_t i = 0; i < sizeof(sidecar_suffixes) / sizeof(sidecar_suffixes[0]); i++) {
+			dstr_copy(&candidate, stem);
+			dstr_cat(&candidate, sidecar_suffixes[i]);
+
+			if (!os_file_exists(candidate.array))
+				continue;
+
+			char *text = os_quick_read_utf8_file(candidate.array);
+			if (text) {
+				size_t n = chapters_parse_sidecar(candidate.array, text, list);
+				bfree(text);
+				if (n > 0) {
+					blog(LOG_INFO, "[vlc-chapters]: %zu chapters from '%s'", n, candidate.array);
+					goto done;
+				}
+			}
+		}
+	}
+
+done:
+	dstr_free(&candidate);
+	dstr_free(&base);
+}
+
+static void load_user_chapters(struct vlc_source *c, const char *media_path, struct chapter_list *list)
+{
+	obs_data_t *settings;
+	obs_data_array_t *array;
+
+	if (!media_path)
+		return;
+
+	settings = obs_source_get_settings(c->source);
+	array = obs_data_get_array(settings, S_USER_CHAPTERS);
+
+	size_t count = obs_data_array_count(array);
+	for (size_t i = 0; i < count; i++) {
+		obs_data_t *item = obs_data_array_item(array, i);
+		if (strcmp(obs_data_get_string(item, "path"), media_path) == 0)
+			chapter_list_add(list, obs_data_get_int(item, "ms"), -1, obs_data_get_string(item, "title"),
+					 CHAPTER_ORIGIN_USER);
+		obs_data_release(item);
+	}
+
+	obs_data_array_release(array);
+	obs_data_release(settings);
+}
+
+static void vlcs_refresh_chapters(struct vlc_source *c)
+{
+	struct chapter_list list;
+	struct chapter_list sidecar;
+	char *path = current_media_path(c);
+
+	chapter_list_init(&list);
+	chapter_list_init(&sidecar);
+
+	load_user_chapters(c, path, &list);
+	load_sidecar_chapters(path, &sidecar);
+
+	if (sidecar.count) {
+		/* a sidecar file replaces embedded chapters */
+		for (size_t i = 0; i < sidecar.count; i++)
+			chapter_list_add(&list, sidecar.items[i].start_ms, sidecar.items[i].end_ms,
+					 sidecar.items[i].title, CHAPTER_ORIGIN_SIDECAR);
+	} else if (!c->hide_embedded) {
+		load_embedded_chapters(c, &list);
+	}
+
+	chapter_list_finalize(&list, (int64_t)libvlc_media_player_get_length_(c->media_player));
+
+	pthread_mutex_lock(&c->chapters_mutex);
+	chapter_list_free(&c->chapters);
+	c->chapters = list;
+	bfree(c->chapters_path);
+	c->chapters_path = path;
+	c->current_chapter = -2; /* forces a chapter_changed signal on the next tick */
+	pthread_mutex_unlock(&c->chapters_mutex);
+
+	chapter_list_free(&sidecar);
+	signal_chapters_changed(c);
+}
+
+static void vlcs_request_refresh(const struct libvlc_event_t *event, void *data)
+{
+	struct vlc_source *c = data;
+	os_atomic_set_bool(&c->refresh_needed, true);
+	UNUSED_PARAMETER(event);
+}
+
+static bool media_is_active(struct vlc_source *c)
+{
+	libvlc_state_t state = libvlc_media_player_get_state_(c->media_player);
+	return state == libvlc_Playing || state == libvlc_Paused;
+}
+
+static void vlcs_seek_or_queue(struct vlc_source *c, int64_t ms)
+{
+	if (media_is_active(c)) {
+		vlcs_set_time(c, ms);
+	} else {
+		c->pending_seek_ms = ms;
+		libvlc_media_list_player_play_(c->media_list_player);
+	}
+}
+
+static void vlcs_video_tick(void *data, float seconds)
+{
+	struct vlc_source *c = data;
+	UNUSED_PARAMETER(seconds);
+
+	if (os_atomic_exchange_bool(&c->refresh_needed, false))
+		vlcs_refresh_chapters(c);
+
+	libvlc_state_t state = libvlc_media_player_get_state_(c->media_player);
+
+	if (c->pending_seek_ms >= 0 && state == libvlc_Playing) {
+		vlcs_set_time(c, c->pending_seek_ms);
+		c->pending_seek_ms = -1;
+	}
+
+	int index = -1;
+	if (state == libvlc_Playing || state == libvlc_Paused) {
+		int64_t t = vlcs_get_time(c);
+		pthread_mutex_lock(&c->chapters_mutex);
+		index = chapter_list_find(&c->chapters, t);
+		pthread_mutex_unlock(&c->chapters_mutex);
+	}
+
+	if (index != c->current_chapter) {
+		c->current_chapter = index;
+		signal_chapter_changed(c, index);
+	}
+}
+
+static bool chapter_start(struct vlc_source *c, int index, int64_t *start_ms)
+{
+	bool ok = false;
+	pthread_mutex_lock(&c->chapters_mutex);
+	if (index >= 0 && (size_t)index < c->chapters.count) {
+		*start_ms = c->chapters.items[index].start_ms;
+		ok = true;
+	}
+	pthread_mutex_unlock(&c->chapters_mutex);
+	return ok;
+}
+
+static bool vlcs_jump_to_chapter(struct vlc_source *c, int index)
+{
+	int64_t start;
+	if (!chapter_start(c, index, &start))
+		return false;
+	vlcs_seek_or_queue(c, start);
+	return true;
+}
+
+static void vlcs_next_chapter(struct vlc_source *c)
+{
+	int64_t t = media_is_active(c) ? vlcs_get_time(c) : -1;
+	pthread_mutex_lock(&c->chapters_mutex);
+	int index = chapter_list_find(&c->chapters, t) + 1;
+	pthread_mutex_unlock(&c->chapters_mutex);
+	vlcs_jump_to_chapter(c, index);
+}
+
+#define PREVIOUS_RESTART_MS 3000
+
+static void vlcs_previous_chapter(struct vlc_source *c)
+{
+	int64_t t = media_is_active(c) ? vlcs_get_time(c) : 0;
+	int64_t start = 0;
+	pthread_mutex_lock(&c->chapters_mutex);
+	int index = chapter_list_find(&c->chapters, t);
+	if (index >= 0)
+		start = c->chapters.items[index].start_ms;
+	pthread_mutex_unlock(&c->chapters_mutex);
+
+	if (index > 0 && t - start < PREVIOUS_RESTART_MS)
+		index--;
+	if (index < 0)
+		index = 0;
+	vlcs_jump_to_chapter(c, index);
+}
+
+/* Adds a user timestamp at ms (or the current time when ms < 0). Returns false when nothing plays. */
+static bool vlcs_add_marker(struct vlc_source *c, int64_t ms, const char *title)
+{
+	char *path = current_media_path(c);
+	struct dstr default_title = {0};
+
+	if (!path)
+		return false;
+	if (ms < 0)
+		ms = vlcs_get_time(c);
+
+	if (!title || !*title) {
+		char buf[32];
+		chapters_format_time(ms, buf, sizeof(buf));
+		dstr_printf(&default_title, "%s %s", obs_module_text("TimestampDefaultTitle"), buf);
+		title = default_title.array;
+	}
+
+	obs_data_t *settings = obs_source_get_settings(c->source);
+	obs_data_array_t *array = obs_data_get_array(settings, S_USER_CHAPTERS);
+	if (!array) {
+		array = obs_data_array_create();
+		obs_data_set_array(settings, S_USER_CHAPTERS, array);
+	}
+
+	obs_data_t *item = obs_data_create();
+	obs_data_set_string(item, "path", path);
+	obs_data_set_int(item, "ms", ms);
+	obs_data_set_string(item, "title", title);
+	obs_data_array_push_back(array, item);
+	obs_data_release(item);
+
+	obs_data_array_release(array);
+	obs_data_release(settings);
+	dstr_free(&default_title);
+	bfree(path);
+
+	os_atomic_set_bool(&c->refresh_needed, true);
+	return true;
+}
+
+/* Finds the stored user timestamp behind chapter `index`. Returns its array position or -1. */
+static long long find_user_marker(struct vlc_source *c, obs_data_array_t *array, int index)
+{
+	int64_t start;
+	bool is_user = false;
+	char *path = NULL;
+	long long found = -1;
+
+	pthread_mutex_lock(&c->chapters_mutex);
+	if (index >= 0 && (size_t)index < c->chapters.count && c->chapters_path) {
+		start = c->chapters.items[index].start_ms;
+		is_user = c->chapters.items[index].origin == CHAPTER_ORIGIN_USER;
+		path = bstrdup(c->chapters_path);
+	}
+	pthread_mutex_unlock(&c->chapters_mutex);
+
+	if (!is_user || !path)
+		goto out;
+
+	size_t count = obs_data_array_count(array);
+	for (size_t i = 0; i < count; i++) {
+		obs_data_t *item = obs_data_array_item(array, i);
+		bool match = obs_data_get_int(item, "ms") == start &&
+			     strcmp(obs_data_get_string(item, "path"), path) == 0;
+		obs_data_release(item);
+		if (match) {
+			found = (long long)i;
+			break;
+		}
+	}
+
+out:
+	bfree(path);
+	return found;
+}
+
+static bool vlcs_edit_marker(struct vlc_source *c, int index, const char *new_title)
+{
+	obs_data_t *settings = obs_source_get_settings(c->source);
+	obs_data_array_t *array = obs_data_get_array(settings, S_USER_CHAPTERS);
+	long long pos = array ? find_user_marker(c, array, index) : -1;
+
+	if (pos >= 0) {
+		if (new_title) {
+			obs_data_t *item = obs_data_array_item(array, (size_t)pos);
+			obs_data_set_string(item, "title", new_title);
+			obs_data_release(item);
+		} else {
+			obs_data_array_erase(array, (size_t)pos);
+		}
+		os_atomic_set_bool(&c->refresh_needed, true);
+	}
+
+	obs_data_array_release(array);
+	obs_data_release(settings);
+	return pos >= 0;
+}
+
+/* Writes the current chapter list next to the media file as <name>.chapters.txt */
+static bool vlcs_export_chapters(struct vlc_source *c, struct dstr *out_path)
+{
+	struct dstr text = {0};
+	bool ok = false;
+
+	pthread_mutex_lock(&c->chapters_mutex);
+	if (c->chapters_path && c->chapters.count && !strstr(c->chapters_path, "://")) {
+		dstr_copy(out_path, c->chapters_path);
+		const char *ext = os_get_path_extension(out_path->array);
+		if (ext)
+			dstr_resize(out_path, (size_t)(ext - out_path->array));
+		dstr_cat(out_path, ".chapters.txt");
+
+		for (size_t i = 0; i < c->chapters.count; i++) {
+			char buf[32];
+			chapters_format_time(c->chapters.items[i].start_ms, buf, sizeof(buf));
+			dstr_catf(&text, "%s %s\n", buf, c->chapters.items[i].title);
+		}
+	}
+	pthread_mutex_unlock(&c->chapters_mutex);
+
+	if (text.len)
+		ok = os_quick_write_utf8_file(out_path->array, text.array, text.len, false);
+	dstr_free(&text);
+
+	if (ok)
+		os_atomic_set_bool(&c->refresh_needed, true);
+	return ok;
+}
+
+/* proc handlers ------------------------------------------------------------ */
+
+static void proc_get_chapters(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	pthread_mutex_lock(&c->chapters_mutex);
+	char *json = chapter_list_to_json(&c->chapters);
+	pthread_mutex_unlock(&c->chapters_mutex);
+	calldata_set_string(cd, "json", json ? json : "[]");
+	free(json);
+}
+
+static void proc_get_status(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	bool active = media_is_active(c);
+
+	pthread_mutex_lock(&c->chapters_mutex);
+	calldata_set_string(cd, "path", c->chapters_path ? c->chapters_path : "");
+	pthread_mutex_unlock(&c->chapters_mutex);
+
+	calldata_set_int(cd, "index", c->current_chapter < -1 ? -1 : c->current_chapter);
+	calldata_set_int(cd, "time_ms", active ? vlcs_get_time(c) : 0);
+	calldata_set_int(cd, "duration_ms", (long long)libvlc_media_player_get_length_(c->media_player));
+	calldata_set_int(cd, "state", (long long)obs_source_media_get_state(c->source));
+}
+
+static void proc_jump_to(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	calldata_set_bool(cd, "ok", vlcs_jump_to_chapter(c, (int)calldata_int(cd, "index")));
+}
+
+static void proc_seek_ms(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	vlcs_seek_or_queue(c, calldata_int(cd, "ms"));
+}
+
+static void proc_next(void *data, calldata_t *cd)
+{
+	vlcs_next_chapter(data);
+	UNUSED_PARAMETER(cd);
+}
+
+static void proc_previous(void *data, calldata_t *cd)
+{
+	vlcs_previous_chapter(data);
+	UNUSED_PARAMETER(cd);
+}
+
+static void proc_add_marker(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	calldata_set_bool(cd, "ok", vlcs_add_marker(c, -1, calldata_string(cd, "title")));
+}
+
+static void proc_rename_marker(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	const char *title = calldata_string(cd, "title");
+	calldata_set_bool(cd, "ok", vlcs_edit_marker(c, (int)calldata_int(cd, "index"), title ? title : ""));
+}
+
+static void proc_remove_marker(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	calldata_set_bool(cd, "ok", vlcs_edit_marker(c, (int)calldata_int(cd, "index"), NULL));
+}
+
+static void proc_export_chapters(void *data, calldata_t *cd)
+{
+	struct vlc_source *c = data;
+	struct dstr path = {0};
+	bool ok = vlcs_export_chapters(c, &path);
+	calldata_set_bool(cd, "ok", ok);
+	calldata_set_string(cd, "path", ok ? path.array : "");
+	dstr_free(&path);
+}
+
+/* hotkeys ------------------------------------------------------------------ */
+
+static void vlcs_chapter_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	struct vlc_source *c = data;
+	UNUSED_PARAMETER(hotkey);
+
+	if (!pressed || !obs_source_showing(c->source))
+		return;
+
+	if (id == c->chapter_next_hotkey) {
+		vlcs_next_chapter(c);
+	} else if (id == c->chapter_prev_hotkey) {
+		vlcs_previous_chapter(c);
+	} else if (id == c->add_marker_hotkey) {
+		vlcs_add_marker(c, -1, NULL);
+	} else {
+		for (int i = 0; i < 9; i++) {
+			if (id == c->jump_hotkeys[i]) {
+				vlcs_jump_to_chapter(c, i);
+				break;
+			}
+		}
+	}
+}
+
+static void vlcs_register_chapter_api(struct vlc_source *c)
+{
+	obs_source_t *source = c->source;
+	proc_handler_t *ph = obs_source_get_proc_handler(source);
+	signal_handler_t *sh = obs_source_get_signal_handler(source);
+
+	signal_handler_add(sh, "void chapters_changed(ptr source)");
+	signal_handler_add(sh, "void chapter_changed(ptr source, int index)");
+
+	proc_handler_add(ph, "void get_chapters(out string json)", proc_get_chapters, c);
+	proc_handler_add(ph,
+			 "void get_status(out string path, out int index, out int time_ms, out int duration_ms, "
+			 "out int state)",
+			 proc_get_status, c);
+	proc_handler_add(ph, "void jump_to(in int index, out bool ok)", proc_jump_to, c);
+	proc_handler_add(ph, "void seek_ms(in int ms)", proc_seek_ms, c);
+	proc_handler_add(ph, "void next_chapter()", proc_next, c);
+	proc_handler_add(ph, "void previous_chapter()", proc_previous, c);
+	proc_handler_add(ph, "void add_marker(in string title, out bool ok)", proc_add_marker, c);
+	proc_handler_add(ph, "void rename_marker(in int index, in string title, out bool ok)", proc_rename_marker, c);
+	proc_handler_add(ph, "void remove_marker(in int index, out bool ok)", proc_remove_marker, c);
+	proc_handler_add(ph, "void export_chapters(out bool ok, out string path)", proc_export_chapters, c);
+
+	c->chapter_next_hotkey = obs_hotkey_register_source(source, "VLCChapters.NextChapter",
+							    obs_module_text("NextChapter"), vlcs_chapter_hotkey, c);
+	c->chapter_prev_hotkey = obs_hotkey_register_source(source, "VLCChapters.PreviousChapter",
+							    obs_module_text("PreviousChapter"), vlcs_chapter_hotkey, c);
+	c->add_marker_hotkey = obs_hotkey_register_source(source, "VLCChapters.AddTimestamp",
+							  obs_module_text("AddTimestamp"), vlcs_chapter_hotkey, c);
+
+	for (int i = 0; i < 9; i++) {
+		struct dstr name = {0};
+		struct dstr desc = {0};
+		dstr_printf(&name, "VLCChapters.JumpToChapter%d", i + 1);
+		dstr_printf(&desc, "%s %d", obs_module_text("JumpToChapter"), i + 1);
+		c->jump_hotkeys[i] = obs_hotkey_register_source(source, name.array, desc.array, vlcs_chapter_hotkey, c);
+		dstr_free(&name);
+		dstr_free(&desc);
+	}
 }
 
 static void vlcs_play_pause_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -943,7 +1615,16 @@ static void *vlcs_create(obs_data_t *settings, obs_source_t *source)
 		source, "VLCChapters.PlaylistPrev", obs_module_text("PlaylistPrev"), vlcs_playlist_prev_hotkey, c);
 
 	pthread_mutex_init_value(&c->mutex);
+	pthread_mutex_init_value(&c->time_mutex);
+	pthread_mutex_init_value(&c->chapters_mutex);
+	chapter_list_init(&c->chapters);
+	c->current_chapter = -2;
+	c->pending_seek_ms = -1;
 	if (pthread_mutex_init(&c->mutex, NULL) != 0)
+		goto error;
+	if (pthread_mutex_init(&c->time_mutex, NULL) != 0)
+		goto error;
+	if (pthread_mutex_init(&c->chapters_mutex, NULL) != 0)
 		goto error;
 
 	if (!load_libvlc())
@@ -969,9 +1650,14 @@ static void *vlcs_create(obs_data_t *settings, obs_source_t *source)
 	event_manager = libvlc_media_player_event_manager_(c->media_player);
 	libvlc_event_attach_(event_manager, libvlc_MediaPlayerEndReached, vlcs_stopped, c);
 	libvlc_event_attach_(event_manager, libvlc_MediaPlayerOpening, vlcs_started, c);
+	libvlc_event_attach_(event_manager, libvlc_MediaPlayerMediaChanged, vlcs_request_refresh, c);
+	libvlc_event_attach_(event_manager, libvlc_MediaPlayerPlaying, vlcs_request_refresh, c);
+	libvlc_event_attach_(event_manager, libvlc_MediaPlayerLengthChanged, vlcs_request_refresh, c);
+	libvlc_event_attach_(event_manager, libvlc_MediaPlayerTitleChanged, vlcs_request_refresh, c);
 
 	proc_handler_t *ph = obs_source_get_proc_handler(source);
 	proc_handler_add(ph, "void get_metadata(in string tag_id out string tag_data)", vlcs_get_metadata, c);
+	vlcs_register_chapter_api(c);
 
 	obs_source_update(source, NULL);
 
@@ -1016,6 +1702,7 @@ static void vlcs_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_NETWORK_CACHING, 400);
 	obs_data_set_default_int(settings, S_TRACK, 1);
 	obs_data_set_default_bool(settings, S_SUBTITLE_ENABLE, false);
+	obs_data_set_default_bool(settings, S_HIDE_EMBEDDED, false);
 	obs_data_set_default_int(settings, S_SUBTITLE_TRACK, 1);
 }
 
@@ -1084,6 +1771,7 @@ static obs_properties_t *vlcs_properties(void *data)
 
 	obs_properties_add_int(ppts, S_TRACK, T_TRACK, 1, 10, 1);
 	obs_properties_add_bool(ppts, S_SUBTITLE_ENABLE, T_SUBTITLE_ENABLE);
+	obs_properties_add_bool(ppts, S_HIDE_EMBEDDED, T_HIDE_EMBEDDED);
 	obs_properties_add_int(ppts, S_SUBTITLE_TRACK, T_SUBTITLE_TRACK, 1, 1000, 1);
 
 	return ppts;
@@ -1178,4 +1866,5 @@ struct obs_source_info vlc_chapters_source_info = {
 	.media_get_time = vlcs_get_time,
 	.media_set_time = vlcs_set_time,
 	.media_get_state = vlcs_get_state,
+	.video_tick = vlcs_video_tick,
 };

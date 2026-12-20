@@ -82,6 +82,10 @@ libvlc_media_list_player_set_playback_mode_;
 LIBVLC_MEDIA_LIST_PLAYER_NEXT libvlc_media_list_player_next_;
 LIBVLC_MEDIA_LIST_PLAYER_PREVIOUS libvlc_media_list_player_previous_;
 
+/* libvlc chapters (optional) */
+LIBVLC_MEDIA_PLAYER_GET_FULL_CHAPTER_DESCRIPTIONS libvlc_media_player_get_full_chapter_descriptions_ = NULL;
+LIBVLC_CHAPTER_DESCRIPTIONS_RELEASE libvlc_chapter_descriptions_release_ = NULL;
+
 void *libvlc_module = NULL;
 #ifdef __APPLE__
 void *libvlc_core_module = NULL;
@@ -159,6 +163,16 @@ static bool load_vlc_funcs(void)
 	LOAD_VLC_FUNC(libvlc_media_list_player_set_playback_mode);
 	LOAD_VLC_FUNC(libvlc_media_list_player_next);
 	LOAD_VLC_FUNC(libvlc_media_list_player_previous);
+
+	/* optional: embedded chapters are skipped if these are missing */
+	libvlc_media_player_get_full_chapter_descriptions_ =
+		os_dlsym(libvlc_module, "libvlc_media_player_get_full_chapter_descriptions");
+	libvlc_chapter_descriptions_release_ = os_dlsym(libvlc_module, "libvlc_chapter_descriptions_release");
+	if (!libvlc_media_player_get_full_chapter_descriptions_ || !libvlc_chapter_descriptions_release_) {
+		libvlc_media_player_get_full_chapter_descriptions_ = NULL;
+		libvlc_chapter_descriptions_release_ = NULL;
+		blog(LOG_WARNING, "[vlc-chapters]: This VLC has no chapter API, embedded chapters are disabled");
+	}
 	return true;
 }
 
