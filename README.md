@@ -3,8 +3,46 @@
 An OBS Studio plugin that adds a **VLC Chapter Player** source: play any audio or video file through VLC,
 jump to chapters and timestamps, and browse them in a Chapters dock.
 
-Status: **milestone 3 (Dock)**. The source is a port of OBS's built-in VLC Video Source under its own id
+Version 1.0.0, for Windows and macOS. The source is a port of OBS's built-in VLC Video Source under its own id
 (`vlc_chapters_source`), so both can be used side by side.
+
+## Requirements
+
+- OBS Studio 30 or newer
+- VLC media player 3.0.x installed in the default location
+  - Windows: the 64-bit VLC from videolan.org (the plugin finds it through the registry, like OBS does)
+  - macOS: `/Applications/VLC.app` (the Apple Silicon or Intel build that matches your Mac, or the universal one)
+
+## Installing
+
+Download the latest files from the repository's **Releases** page.
+
+### Windows
+
+1. Close OBS.
+2. Run `obs-vlc-chapters-<version>-windows-x64-Installer.exe` and follow the steps. It installs into
+   `C:\ProgramData\obs-studio\plugins\obs-vlc-chapters`. (The `.zip` has the same files for a manual copy.)
+3. Start OBS, add a **VLC Chapter Player** source, and open **Docks > Chapters**.
+
+To uninstall, use Windows Settings > Apps > VLC Chapters for OBS.
+
+### macOS
+
+The macOS package is not signed with an Apple Developer ID, so macOS asks you to allow it once.
+
+1. Close OBS and double click `obs-vlc-chapters-<version>-macos-universal.pkg`.
+2. If macOS says it "cannot verify" the package, click **Done**, then open
+   **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about
+   `obs-vlc-chapters`. Confirm with your password and finish the installer.
+3. Start OBS. If the source or the Chapters dock does not appear, macOS blocked the plugin itself. Run this once in
+   Terminal and restart OBS:
+
+   ```sh
+   xattr -r -d com.apple.quarantine ~/Library/Application\ Support/obs-studio/plugins/obs-vlc-chapters.plugin
+   ```
+
+If you use the `.zip` instead, copy `obs-vlc-chapters.plugin` to `~/Library/Application Support/obs-studio/plugins/`
+and run the same `xattr` command.
 
 ## Chapters dock
 
@@ -46,30 +84,22 @@ The time shown in OBS's media controls is smoothed: VLC itself only reports the 
 
 Run the parser tests with `cmake -DENABLE_TESTS=ON` and `ctest`.
 
-## Requirements
-
-- OBS Studio 30 or newer
-- VLC 3.0.x, 64-bit, installed in the default location
-  - Windows: from videolan.org (the plugin finds it through the registry, like OBS does)
-  - macOS: `/Applications/VLC.app` (pick the Apple Silicon or Intel build that matches your Mac, or the universal one)
-
 ## Building
 
 This project uses the official [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate) build system.
 
 - Windows: Visual Studio 2022, CMake 3.28+: `cmake --preset windows-x64` then `cmake --build --preset windows-x64`
 - macOS: Xcode 15+, CMake 3.28+: `cmake --preset macos` then `cmake --build --preset macos`
-- Linux (development only): install `libobs-dev`, then `cmake -S . -B build -G Ninja && cmake --build build`
+- Linux (development and tests only): install `libobs-dev` and `qt6-base-dev`, then `cmake -S . -B build -G Ninja && cmake --build build`
 
 The preset builds download OBS sources and prebuilt dependencies automatically. libVLC is loaded at runtime
 from your VLC install; only its headers (vendored in `third_party/vlc/include`, LGPL-2.1) are needed to build.
 
-## Installing a build
+## Releasing
 
-- Windows: copy the built `obs-vlc-chapters` folder to `C:\ProgramData\obs-studio\plugins\`
-- macOS: copy `obs-vlc-chapters.plugin` to `~/Library/Application Support/obs-studio/plugins/`
-
-Then restart OBS and add a source of type **VLC Chapter Player**.
+Push a version tag (for example `git tag 1.0.1 && git push origin 1.0.1`) after updating `version` in
+`buildspec.json`. GitHub Actions builds both platforms and creates a draft release with the Windows installer,
+the Windows `.zip`, and the macOS `.pkg` and `.zip`. Review it on the Releases page and publish it.
 
 ## License
 

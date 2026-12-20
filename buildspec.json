@@ -38,7 +38,7 @@
     },
     "name": "obs-vlc-chapters",
     "displayName": "VLC Chapters for OBS",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "author": "Dev Ters",
     "website": "https://github.com/Terwel-Jade/obs-vlc-chapters",
     "email": "199070688+Terwel-Jade@users.noreply.github.com"

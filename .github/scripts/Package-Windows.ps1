@@ -67,6 +67,27 @@ function Package {
     }
     Compress-Archive -Force @CompressArgs
     Log-Group
+
+    # Windows installer (.exe) via Inno Setup 6, preinstalled on GitHub's Windows runners.
+    $Iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+    if ( Test-Path $Iscc ) {
+        Log-Group "Building installer for ${ProductName}..."
+        $IsccArgs = @(
+            '/Qp'
+            "/DAppVersion=${ProductVersion}"
+            "/DSourceDir=${ProjectRoot}\release\${Configuration}"
+            "/DOutputDir=${ProjectRoot}\release"
+            "/DOutputName=${OutputName}-Installer"
+            "${ProjectRoot}\installer\windows\${ProductName}.iss"
+        )
+        & $Iscc @IsccArgs
+        if ( $LASTEXITCODE -ne 0 ) {
+            throw "Inno Setup failed with exit code ${LASTEXITCODE}"
+        }
+        Log-Group
+    } else {
+        Write-Warning "Inno Setup 6 not found (${Iscc}); skipping the .exe installer."
+    }
 }
 
 Package

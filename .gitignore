@@ -9,6 +9,7 @@
 !/src
 !/third_party
 !/tests
+!/installer
 !.clang-format
 !.gersemirc
 !.gitignore
