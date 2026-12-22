@@ -1,100 +1,136 @@
-# VLC Chapters for OBS
+<p align="center">
+  <img src="docs/images/icon.png" width="96" alt="VLC Chapters icon">
+</p>
 
-An OBS Studio plugin that adds a **VLC Chapter Player** source: play any audio or video file through VLC,
-jump to chapters and timestamps, and browse them in a Chapters dock.
+<h1 align="center">VLC Chapters for OBS</h1>
 
-Version 1.0.0, for Windows and macOS. The source is a port of OBS's built-in VLC Video Source under its own id
-(`vlc_chapters_source`), so both can be used side by side.
+<p align="center">
+  Play a video or audio file in OBS Studio and jump straight to any chapter.
+</p>
 
-## Requirements
+<p align="center">
+  <a href="https://github.com/Terwel-Jade/obs-vlc-chapters/releases/latest"><b>Download for Windows and macOS</b></a>
+</p>
 
-- OBS Studio 30 or newer
-- VLC media player 3.0.x installed in the default location
-  - Windows: the 64-bit VLC from videolan.org (the plugin finds it through the registry, like OBS does)
-  - macOS: `/Applications/VLC.app` (the Apple Silicon or Intel build that matches your Mac, or the universal one)
+![OBS Studio playing a video, with the Chapters dock on the right listing its chapters](docs/images/obs-overview.png)
 
-## Installing
+## What it does
 
-Download the latest files from the repository's **Releases** page.
+- **Lists the chapters** of the file you are playing in a dock inside OBS.
+- **Jumps to a chapter** with a double click, a button or a hotkey.
+- **Saves your own timestamps** while a file plays, without changing the file.
+- **Reads chapters** from MP4 and MKV files, or from a simple text file next to your media.
+
+## See it in action
+
+Double click a chapter to jump to it, or use **Previous** and **Next** to step through the list.
+
+![Double clicking chapters in the dock moves the video to that chapter](docs/images/chapter-jump.gif)
+
+## Install
+
+You need:
+
+- **OBS Studio 30** or newer
+- **[VLC media player](https://www.videolan.org/vlc/) 3.0**, installed in its default location. On Windows, use the 64-bit version.
 
 ### Windows
 
 1. Close OBS.
-2. Run `obs-vlc-chapters-<version>-windows-x64-Installer.exe` and follow the steps. It installs into
-   `C:\ProgramData\obs-studio\plugins\obs-vlc-chapters`. (The `.zip` has the same files for a manual copy.)
-3. Start OBS, add a **VLC Chapter Player** source, and open **Docks > Chapters**.
-
-To uninstall, use Windows Settings > Apps > VLC Chapters for OBS.
+2. Download the `windows-x64-Installer.exe` file from the [latest release](https://github.com/Terwel-Jade/obs-vlc-chapters/releases/latest) and run it.
+3. The installer is not code signed. If Windows shows "Windows protected your PC", click **More info**, then **Run anyway**.
 
 ### macOS
 
-The macOS package is not signed with an Apple Developer ID, so macOS asks you to allow it once.
+1. Close OBS.
+2. Download the `macos-universal.pkg` file from the [latest release](https://github.com/Terwel-Jade/obs-vlc-chapters/releases/latest) and double click it.
+3. The package is not signed with an Apple Developer ID. If macOS says it cannot verify it, click **Done**, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
 
-1. Close OBS and double click `obs-vlc-chapters-<version>-macos-universal.pkg`.
-2. If macOS says it "cannot verify" the package, click **Done**, then open
-   **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about
-   `obs-vlc-chapters`. Confirm with your password and finish the installer.
-3. Start OBS. If the source or the Chapters dock does not appear, macOS blocked the plugin itself. Run this once in
-   Terminal and restart OBS:
+Is the source or the dock missing after you restart OBS? See [Troubleshooting](#troubleshooting).
 
-   ```sh
-   xattr -r -d com.apple.quarantine ~/Library/Application\ Support/obs-studio/plugins/obs-vlc-chapters.plugin
-   ```
+## Get started
 
-If you use the `.zip` instead, copy `obs-vlc-chapters.plugin` to `~/Library/Application Support/obs-studio/plugins/`
-and run the same `xattr` command.
+1. In the **Sources** panel, click **+** and choose **VLC Chapter Player**.
+2. Add your video or audio file to the **Playlist** and click **OK**.
+3. Open **Docks > Chapters**.
+4. Double click a chapter to jump to it.
 
-## Chapters dock
+## The Chapters dock
 
-Open it from **Docks > Chapters**. It follows the VLC Chapter Player source in the current scene (untick
-"Follow current scene" to pick one yourself), shows the file, position and chapter list, and highlights the
-chapter that is playing.
+<img src="docs/images/chapters-dock.png" width="400" alt="The Chapters dock with the source, position, search box, chapter list and buttons">
 
-- **Double click** a chapter to jump to it. A single click only selects it, so a stray click while live does nothing.
-- Right click: jump, copy timestamp, rename or delete (your own timestamps only).
-- Search box filters long lists. Previous / Play-Pause / Next, Add Timestamp, and Export (writes
-  `<name>.chapters.txt` next to the media file).
+The chapter that is playing is shown in **bold**. The **From** column tells you where each chapter came from:
 
-## Chapters
-
-Chapters are merged from three places:
-
-1. **Your timestamps**, added with the "Add Timestamp" hotkey (saved in the scene collection, per file).
-2. **A sidecar file** next to the media with the same name, which replaces embedded chapters:
-   `movie.chapters.txt` (one `0:00 Title` per line), `movie.cue`, `movie.vtt` / `movie.chapters.vtt`
-   (WebVTT chapters), or `movie.ffmetadata` (FFmpeg's chapter format).
-3. **Chapters embedded in the file** (MP4/M4B chapter tracks, MKV chapters), unless
-   "Ignore chapters embedded in the media file" is ticked in the source properties.
-
-Hotkeys (Settings > Hotkeys, per source): Next Chapter, Previous Chapter (within 3 s of a chapter's start it
-goes to the one before), Add Timestamp, and Jump to Chapter 1-9.
-
-The time shown in OBS's media controls is smoothed: VLC itself only reports the position every 250-500 ms.
-
-### Source API (procs and signals)
-
-| Kind | Signature |
+| From | Meaning |
 | --- | --- |
-| proc | `get_chapters(out string json)` |
-| proc | `get_status(out string path, out int index, out int time_ms, out int duration_ms, out int state)` |
-| proc | `jump_to(in int index, out bool ok)`, `seek_ms(in int ms)`, `next_chapter()`, `previous_chapter()` |
-| proc | `add_marker(in string title, out bool ok)`, `rename_marker(in int index, in string title, out bool ok)`, `remove_marker(in int index, out bool ok)` |
-| proc | `export_chapters(out bool ok, out string path)` writes `<name>.chapters.txt` next to the media |
-| signal | `chapters_changed(ptr source)`, `chapter_changed(ptr source, int index)` |
+| File | Saved inside the media file |
+| Chapter file | Read from a text file next to the media |
+| Mine | A timestamp you added |
 
-Run the parser tests with `cmake -DENABLE_TESTS=ON` and `ctest`.
+A single click only selects a chapter, so a stray click while you are live does nothing.
 
-## Building
+The dock follows the player in your current scene. Untick **Follow current scene** to choose a player yourself.
 
-This project uses the official [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate) build system.
+### Add your own timestamps
 
-- Windows: Visual Studio 2022, CMake 3.28+: `cmake --preset windows-x64` then `cmake --build --preset windows-x64`
-- macOS: Xcode 15+, CMake 3.28+: `cmake --preset macos` then `cmake --build --preset macos`
-- Linux (development and tests only): install `libobs-dev` and `qt6-base-dev`, then `cmake -S . -B build -G Ninja && cmake --build build`
+Click **Add Timestamp** while the file plays and give it a name. Timestamps are saved with your OBS scene collection.
 
-The preset builds download OBS sources and prebuilt dependencies automatically. libVLC is loaded at runtime
-from your VLC install; only its headers (vendored in `third_party/vlc/include`, LGPL-2.1) are needed to build.
+<img src="docs/images/add-timestamp.png" width="228" alt="The Add Timestamp window with a title typed in">
+
+### Search and edit
+
+Type in the search box to shorten a long list. Right click a chapter to jump to it or copy its time. You can also rename or delete timestamps you added.
+
+<img src="docs/images/dock-search.png" width="380" alt="The dock showing only chapters that match the search"> <img src="docs/images/dock-right-click.png" width="380" alt="The right click menu with Jump to Chapter, Copy Timestamp, Rename and Delete">
+
+## Hotkeys
+
+Set these in **Settings > Hotkeys**, under the name of your VLC Chapter Player source:
+
+| Hotkey | What it does |
+| --- | --- |
+| Next Chapter | Goes to the next chapter |
+| Previous Chapter | Restarts the current chapter, or goes to the one before if you are in its first 3 seconds |
+| Add Timestamp | Saves the current position |
+| Jump to Chapter 1 to 9 | Goes straight to that chapter |
+
+## Use a chapter file
+
+If your media has no chapters, put a text file with the same name next to it. For `workshop.mp4`, create `workshop.chapters.txt`:
+
+```text
+0:00 Welcome
+1:35 Choosing your beans
+4:50 Grind size explained
+```
+
+**Export** in the dock creates this file from the current list.
+
+The plugin also reads `.cue`, `.vtt` (WebVTT) and `.ffmetadata` (FFmpeg) files. A chapter file replaces the chapters inside the media. Your own timestamps are always kept.
+
+## Troubleshooting
+
+**The VLC Chapter Player source and the dock are missing.** The plugin could not find VLC. Check that VLC 3.0 is installed in its default location, then restart OBS. On Windows it must be the 64-bit version. On a Mac it must be in Applications and match your Mac (Apple Silicon, Intel or universal).
+
+**They are still missing on macOS.** macOS may have blocked the plugin. Run this in Terminal, then restart OBS:
+
+```sh
+xattr -r -d com.apple.quarantine ~/Library/Application\ Support/obs-studio/plugins/obs-vlc-chapters.plugin
+```
+
+**No chapters are listed.** The file may not contain any. Add your own timestamps or use a [chapter file](#use-a-chapter-file). Also check that **Ignore chapters embedded in the media file** is unticked in the source properties.
+
+**Something else?** [Open an issue](https://github.com/Terwel-Jade/obs-vlc-chapters/issues) with your OBS version, your operating system and the OBS log file.
+
+## Uninstall
+
+- **Windows:** open **Settings > Apps** and uninstall **VLC Chapters for OBS**.
+- **macOS:** delete `obs-vlc-chapters.plugin` from `~/Library/Application Support/obs-studio/plugins/`.
+
+## For developers
+
+Build steps and the source API are in the [developer notes](docs/development.md).
 
 ## License
 
-GPL-2.0-or-later. The source starts from OBS Studio's `plugins/vlc-video`.
+[GPL-2.0-or-later](LICENSE). The player is based on the VLC Video Source in [OBS Studio](https://github.com/obsproject/obs-studio). This is an independent project, not made or endorsed by the OBS Project or VideoLAN.
