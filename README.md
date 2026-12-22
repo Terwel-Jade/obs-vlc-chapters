@@ -95,12 +95,6 @@ This project uses the official [obs-plugintemplate](https://github.com/obsprojec
 The preset builds download OBS sources and prebuilt dependencies automatically. libVLC is loaded at runtime
 from your VLC install; only its headers (vendored in `third_party/vlc/include`, LGPL-2.1) are needed to build.
 
-## Releasing
-
-Push a version tag (for example `git tag 1.0.1 && git push origin 1.0.1`) after updating `version` in
-`buildspec.json`. GitHub Actions builds both platforms and creates a draft release with the Windows installer,
-the Windows `.zip`, and the macOS `.pkg` and `.zip`. Review it on the Releases page and publish it.
-
 ## License
 
 GPL-2.0-or-later. The source starts from OBS Studio's `plugins/vlc-video`.
